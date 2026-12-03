@@ -1,30 +1,17 @@
 import hmac
 import json
 import os
-import sqlite3
-from datetime import datetime, timezone
 
-import requests
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError
 from flask import Flask, jsonify, request
 
 app = Flask(__name__)
 
-EVENTS_FILE = os.environ.get("EVENTS_FILE", "events.jsonl")
-DB_FILE = os.environ.get("DB_FILE", "dedupe.db")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
-ZOHO_FUNCTION_URL = os.environ.get("ZOHO_FUNCTION_URL", "")
-ZOHO_TIMEOUT = int(os.environ.get("ZOHO_TIMEOUT", "15"))
+SQS_QUEUE_URL = os.environ.get("SQS_QUEUE_URL", "")
 
-
-def get_db():
-    conn = sqlite3.connect(DB_FILE, timeout=10)
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS processed ("
-        "app_id TEXT NOT NULL, type TEXT NOT NULL, outcome TEXT NOT NULL, "
-        "event_id TEXT, created_at TEXT, "
-        "PRIMARY KEY (app_id, type, outcome))"
-    )
-    return conn
+sqs = boto3.client("sqs", region_name=os.environ.get("AWS_REGION"))
 
 
 def is_authorized():
@@ -58,38 +45,6 @@ def extract_event(payload):
     return event
 
 
-def claim(conn, event):
-    try:
-        conn.execute(
-            "INSERT INTO processed (app_id, type, outcome, event_id, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (
-                event["app_id"],
-                event["type"],
-                event["outcome"],
-                event["event_id"],
-                datetime.now(timezone.utc).isoformat(),
-            ),
-        )
-        conn.commit()
-        return True
-    except sqlite3.IntegrityError:
-        return False
-
-
-def release(conn, event):
-    conn.execute(
-        "DELETE FROM processed WHERE app_id = ? AND type = ? AND outcome = ?",
-        (event["app_id"], event["type"], event["outcome"]),
-    )
-    conn.commit()
-
-
-def forward(event):
-    response = requests.post(ZOHO_FUNCTION_URL, json=event, timeout=ZOHO_TIMEOUT)
-    response.raise_for_status()
-
-
 @app.get("/health")
 def health():
     return jsonify(status="ok")
@@ -104,44 +59,19 @@ def webhook():
     if payload is None:
         return jsonify(error="invalid json"), 400
 
-    with open(EVENTS_FILE, "a", encoding="utf-8") as f:
-        f.write(json.dumps({
-            "received_at": datetime.now(timezone.utc).isoformat(),
-            "data": payload,
-        }) + "\n")
-
     event = extract_event(payload)
     if event is None:
         return jsonify(error="missing required fields"), 400
 
-    if not ZOHO_FUNCTION_URL:
-        return jsonify(status="received", forwarded=False, event=event), 200
+    if not SQS_QUEUE_URL:
+        return jsonify(status="received", queued=False, event=event), 200
 
-    conn = get_db()
     try:
-        if not claim(conn, event):
-            return jsonify(status="duplicate", forwarded=False), 200
-        try:
-            forward(event)
-        except requests.RequestException:
-            release(conn, event)
-            return jsonify(error="forward failed"), 502
-    finally:
-        conn.close()
+        sqs.send_message(QueueUrl=SQS_QUEUE_URL, MessageBody=json.dumps(event))
+    except (BotoCoreError, ClientError):
+        return jsonify(error="queue unavailable"), 503
 
-    return jsonify(status="forwarded", forwarded=True, event=event), 200
-
-
-@app.get("/events")
-def events():
-    if not is_authorized():
-        return jsonify(error="unauthorized"), 401
-
-    if not os.path.exists(EVENTS_FILE):
-        return jsonify([])
-
-    with open(EVENTS_FILE, encoding="utf-8") as f:
-        return jsonify([json.loads(line) for line in f if line.strip()])
+    return jsonify(status="queued", queued=True, event=event), 202
 
 
 if __name__ == "__main__":
